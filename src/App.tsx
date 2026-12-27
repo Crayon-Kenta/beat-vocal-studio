@@ -260,20 +260,20 @@ export function App() {
         <div className="mx-auto max-w-2xl px-3 py-2.5">
           <div className="flex items-center justify-between gap-2">
             {/* Brand + Session Label */}
-            <div className="min-w-0">
-              <h1 className="truncate text-[11px] font-bold tracking-[0.14em] text-zinc-200">
+            <div className="min-w-0 shrink">
+              <h1 className="truncate text-[10px] font-bold tracking-[0.12em] text-zinc-200 sm:text-[11px]">
                 {CTA_CONFIG.brandName}
               </h1>
-              <p className="text-[9px] text-zinc-500">SESSION / ローカル完結</p>
+              <p className="truncate text-[9px] text-zinc-500">SESSION</p>
             </div>
 
             {/* Recessed Green-White DAW LCD Counter */}
-            <div className="daw-lcd flex items-center gap-3 rounded-md border border-[#2f3540] px-3 py-1.5">
-              <div>
-                <div className="font-mono-tabular text-xs font-semibold tracking-wider text-emerald-200 sm:text-sm">
+            <div className="daw-lcd flex shrink-0 items-center gap-2.5 rounded-md border border-[#2f3540] px-2.5 py-1">
+              <div className="whitespace-nowrap">
+                <div className="font-mono-tabular text-[11px] font-semibold tracking-wider text-emerald-200 sm:text-sm">
                   {formatBarsBeatsTicks(currentTimeSec, activeBeat.bpm)}
                 </div>
-                <div className="text-[8px] tracking-widest text-zinc-500">
+                <div className="text-[7px] tracking-widest text-zinc-500 sm:text-[8px]">
                   BARS | BEATS | TICKS
                 </div>
               </div>
@@ -293,10 +293,10 @@ export function App() {
               type="button"
               onClick={() => setExportModalOpen(true)}
               disabled={!beatBuffer || transport === 'recording'}
-              className="daw-btn inline-flex items-center gap-1.5 rounded-md px-2.5 py-2 text-[11px] font-bold tracking-wide text-zinc-100 disabled:opacity-40"
+              className="daw-btn inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-[10px] font-bold tracking-wide text-zinc-100 disabled:opacity-40 sm:px-2.5 sm:py-2 sm:text-[11px]"
             >
               <Download className="h-3.5 w-3.5 text-amber-400" />
-              <span>EXPORT MP3</span>
+              <span>MP3</span>
             </button>
           </div>
 

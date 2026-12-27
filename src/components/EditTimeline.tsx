@@ -319,14 +319,11 @@ export function EditTimeline({
           </div>
 
           {/* Track 2 Header: MAIN VOCAL */}
-          <div className="relative flex h-[76px] flex-col justify-between py-2 pl-3 pr-2">
+          <div className="relative flex h-[76px] flex-col justify-between overflow-hidden py-1.5 pl-3 pr-2">
             <span className="absolute inset-y-0 left-0 w-1.5 bg-[#4fa3d1]" />
             <div className="flex items-center justify-between gap-1">
-              <div className="min-w-0">
-                <div className="truncate text-[11px] font-bold tracking-wide text-zinc-100">
-                  2. VOCAL
-                </div>
-                <div className="text-[9px] text-zinc-400">メインボーカル</div>
+              <div className="truncate text-[11px] font-bold tracking-wide text-zinc-100">
+                2. VOCAL
               </div>
               {vocalTake && (
                 <button
@@ -336,7 +333,7 @@ export function EditTimeline({
                   aria-label="録音テイクを削除"
                   className="rounded p-0.5 text-zinc-400 transition hover:bg-red-500/20 hover:text-red-300"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  <Trash2 className="h-3 w-3" />
                 </button>
               )}
             </div>
@@ -347,7 +344,7 @@ export function EditTimeline({
                 type="button"
                 onClick={onArmMic}
                 title="マイク録音待機 / レベルチェック"
-                className={`h-5 w-6 rounded text-[10px] font-bold transition ${
+                className={`h-4.5 w-6 rounded text-[9px] font-bold transition ${
                   micArmed || isRecording
                     ? 'border border-red-400/80 bg-red-600 text-white'
                     : 'border border-[#3b424e] bg-[#2a2f38] text-zinc-300 hover:bg-[#353b46]'
@@ -359,7 +356,7 @@ export function EditTimeline({
                 id="vocal-solo-btn"
                 type="button"
                 onClick={() => onChangeMix((p) => ({ ...p, vocalSolo: !p.vocalSolo }))}
-                className={`h-5 w-6 rounded text-[10px] font-bold transition ${
+                className={`h-4.5 w-6 rounded text-[9px] font-bold transition ${
                   mix.vocalSolo
                     ? 'border border-amber-300/80 bg-amber-400 text-zinc-950'
                     : 'border border-[#3b424e] bg-[#2a2f38] text-zinc-300 hover:bg-[#353b46]'
@@ -371,7 +368,7 @@ export function EditTimeline({
                 id="vocal-mute-btn"
                 type="button"
                 onClick={() => onChangeMix((p) => ({ ...p, vocalMuted: !p.vocalMuted }))}
-                className={`h-5 w-6 rounded text-[10px] font-bold transition ${
+                className={`h-4.5 w-6 rounded text-[9px] font-bold transition ${
                   mix.vocalMuted
                     ? 'border border-sky-400/70 bg-sky-500 text-zinc-950'
                     : 'border border-[#3b424e] bg-[#2a2f38] text-zinc-300 hover:bg-[#353b46]'
@@ -379,6 +376,9 @@ export function EditTimeline({
               >
                 M
               </button>
+            </div>
+
+            <div className="flex items-center gap-1.5">
               <input
                 id="vocal-volume-slider"
                 type="range"
@@ -388,8 +388,11 @@ export function EditTimeline({
                 value={mix.vocalVolume}
                 onChange={(e) => onChangeMix((p) => ({ ...p, vocalVolume: Number(e.target.value) }))}
                 aria-label="ボーカル音量"
-                className="daw-fader ml-1 flex-1"
+                className="daw-fader w-full"
               />
+              <span className="w-7 text-right font-mono-tabular text-[9px] text-zinc-400">
+                {Math.round(mix.vocalVolume * 100)}
+              </span>
             </div>
           </div>
         </div>
