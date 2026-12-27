@@ -1,11 +1,12 @@
 import type { MixSettings, VocalTake } from './types';
-import { createVocalFxChain } from './fxChain';
+import { applyNoiseGateToSamples, createVocalFxChain } from './fxChain';
 import Mp3EncoderWorker from './mp3Encoder.worker?worker&inline';
 
 export interface RenderMixParams {
   beatBuffer: AudioBuffer;
   vocalTake: VocalTake | null;
   mix: MixSettings;
+  bpm: number;
   sampleRate: number;
 }
 
@@ -13,68 +14,15 @@ export interface ExportResult {
   blob: Blob;
   durationSec: number;
   sampleRate: number;
-  format: 'mp3' | 'wav';
-  kbps?: number;
+  kbps: number;
 }
 
 /**
- * Encodes an AudioBuffer (stereo or mono) into a standard 16-bit PCM WAV Blob.
- */
-export function encodeWavFromAudioBuffer(buffer: AudioBuffer): Blob {
-  const numChannels = Math.min(2, buffer.numberOfChannels);
-  const sampleRate = buffer.sampleRate;
-  const numFrames = buffer.length;
-  const bytesPerSample = 2;
-  const blockAlign = numChannels * bytesPerSample;
-  const dataByteLength = numFrames * blockAlign;
-  const totalByteLength = 44 + dataByteLength;
-
-  const arrayBuffer = new ArrayBuffer(totalByteLength);
-  const view = new DataView(arrayBuffer);
-
-  const writeString = (offset: number, str: string) => {
-    for (let i = 0; i < str.length; i++) {
-      view.setUint8(offset + i, str.charCodeAt(i));
-    }
-  };
-
-  writeString(0, 'RIFF');
-  view.setUint32(4, 36 + dataByteLength, true);
-  writeString(8, 'WAVE');
-  writeString(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, numChannels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * blockAlign, true);
-  view.setUint16(32, blockAlign, true);
-  view.setUint16(34, 16, true);
-  writeString(36, 'data');
-  view.setUint32(40, dataByteLength, true);
-
-  const channels: Float32Array[] = [];
-  for (let ch = 0; ch < numChannels; ch++) {
-    channels.push(buffer.getChannelData(ch));
-  }
-
-  let offset = 44;
-  for (let i = 0; i < numFrames; i++) {
-    for (let ch = 0; ch < numChannels; ch++) {
-      const sample = Math.max(-1, Math.min(1, channels[ch][i]));
-      const int16 = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
-      view.setInt16(offset, int16, true);
-      offset += 2;
-    }
-  }
-
-  return new Blob([arrayBuffer], { type: 'audio/wav' });
-}
-
-/**
- * Shared OfflineAudioContext mixdown renderer used by both MP3 and WAV exporters.
+ * OfflineAudioContext mixdown renderer applying the exact same 6-insert vocal FX chain
+ * (Noise Gate, HPF, Comp, Doubler, BPM Delay, Reverb), latency offset, and master limiter.
  */
 export async function renderMixAudioBuffer(params: RenderMixParams): Promise<AudioBuffer> {
-  const { beatBuffer, vocalTake, mix, sampleRate } = params;
+  const { beatBuffer, vocalTake, mix, bpm, sampleRate } = params;
 
   let totalDuration = beatBuffer.duration;
   if (vocalTake) {
@@ -82,7 +30,8 @@ export async function renderMixAudioBuffer(params: RenderMixParams): Promise<Aud
       vocalTake.recordedStartSec -
       vocalTake.autoOffsetMs / 1000 +
       mix.manualOffsetMs / 1000;
-    const vocalEnd = Math.max(0, vocalEffectiveStart) + vocalTake.durationSec + 1.2;
+    const tailSec = mix.fx.reverb.enabled ? Math.max(1.5, mix.fx.reverb.decaySec) : 1.0;
+    const vocalEnd = Math.max(0, vocalEffectiveStart) + vocalTake.durationSec + tailSec;
     totalDuration = Math.max(totalDuration, vocalEnd);
   }
 
@@ -90,9 +39,9 @@ export async function renderMixAudioBuffer(params: RenderMixParams): Promise<Aud
   const offline = new OfflineAudioContext(2, totalFrames, sampleRate);
 
   const masterLimiter = offline.createDynamicsCompressor();
-  masterLimiter.threshold.value = -1.5;
-  masterLimiter.knee.value = 3;
-  masterLimiter.ratio.value = 12;
+  masterLimiter.threshold.value = -2.0;
+  masterLimiter.knee.value = 4;
+  masterLimiter.ratio.value = 14;
   masterLimiter.attack.value = 0.002;
   masterLimiter.release.value = 0.08;
   masterLimiter.connect(offline.destination);
@@ -112,13 +61,18 @@ export async function renderMixAudioBuffer(params: RenderMixParams): Promise<Aud
   // 2. Main Vocal Track
   const vocalAudible = vocalTake !== null && !mix.vocalMuted;
   if (vocalAudible && vocalTake) {
-    const vocalBuffer = offline.createBuffer(1, vocalTake.samples.length, vocalTake.sampleRate);
-    vocalBuffer.copyToChannel(new Float32Array(vocalTake.samples), 0);
+    const gatedSamples = applyNoiseGateToSamples(
+      vocalTake.samples,
+      vocalTake.sampleRate,
+      mix.fx.gate
+    );
+    const vocalBuffer = offline.createBuffer(1, gatedSamples.length, vocalTake.sampleRate);
+    vocalBuffer.copyToChannel(gatedSamples, 0);
 
     const vocalSrc = offline.createBufferSource();
     vocalSrc.buffer = vocalBuffer;
 
-    const fxChain = createVocalFxChain(offline, mix.vocalPreset, mix.vocalFxAmount);
+    const fxChain = createVocalFxChain(offline, mix.fx, bpm);
 
     const vocalGain = offline.createGain();
     vocalGain.gain.value = mix.vocalVolume;
@@ -149,20 +103,9 @@ export async function renderMixAudioBuffer(params: RenderMixParams): Promise<Aud
   return offline.startRendering();
 }
 
-export async function renderMixToWav(params: RenderMixParams): Promise<ExportResult> {
-  const rendered = await renderMixAudioBuffer(params);
-  const blob = encodeWavFromAudioBuffer(rendered);
-  return {
-    blob,
-    durationSec: rendered.duration,
-    sampleRate: rendered.sampleRate,
-    format: 'wav',
-  };
-}
-
 /**
- * Renders the mix with OfflineAudioContext and encodes stereo MP3 (default 192 kbps)
- * inside a dedicated Web Worker so mobile UI stays completely responsive.
+ * Renders the mix with OfflineAudioContext and encodes stereo MP3 (192 kbps)
+ * inside a dedicated inline Web Worker so mobile UI stays completely responsive.
  */
 export async function renderMixToMp3(
   params: RenderMixParams,
@@ -186,7 +129,6 @@ export async function renderMixToMp3(
       const msg = event.data;
       if (!msg) return;
       if (msg.type === 'progress') {
-        // Map worker 0..100% into overall 20..99%
         const overall = 20 + Math.round((msg.percent / 100) * 79);
         onProgress?.(overall);
       } else if (msg.type === 'done') {
@@ -223,7 +165,6 @@ export async function renderMixToMp3(
     blob: new Blob([mp3Buffer], { type: 'audio/mpeg' }),
     durationSec: rendered.duration,
     sampleRate: rendered.sampleRate,
-    format: 'mp3',
     kbps,
   };
 }

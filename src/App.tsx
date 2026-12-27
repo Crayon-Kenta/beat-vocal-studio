@@ -1,32 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Download,
-  FolderOpen,
-  Headphones,
-  Loader2,
-  Music2,
-  ShieldCheck,
-  Trash2,
-  Volume2,
-  VolumeX,
-} from 'lucide-react';
+import { Download, FolderOpen, Loader2, Music2 } from 'lucide-react';
 import { BeatVocalAudioEngine } from './audio/audioEngine';
 import {
   BUILTIN_BEATS,
   VOCAL_PRESETS,
+  cloneFxConfig,
   type BeatMetadata,
   type BuiltinBeatId,
   type LatencyInfo,
   type MeterData,
   type MixSettings,
   type TransportState,
+  type VocalFxConfig,
   type VocalPresetId,
   type VocalTake,
 } from './audio/types';
 import { CTA_CONFIG, type LockedProFeature } from './config/ctaConfig';
 import { detectBrowserEnvironment } from './platform/environment';
 import { InAppBrowserBanner } from './components/InAppBrowserBanner';
-import { WaveformCanvas } from './components/WaveformCanvas';
+import { EditTimeline } from './components/EditTimeline';
 import { InputMeter } from './components/InputMeter';
 import { LatencyControl } from './components/LatencyControl';
 import { EffectRack } from './components/EffectRack';
@@ -35,6 +27,8 @@ import { EarphoneGuideModal } from './components/EarphoneGuideModal';
 import { ProServiceModal } from './components/ProServiceModal';
 import { ExportModal } from './components/ExportModal';
 
+const DEFAULT_PRESET = VOCAL_PRESETS.find((p) => p.id === 'rap-vocals') ?? VOCAL_PRESETS[0];
+
 const INITIAL_MIX: MixSettings = {
   beatVolume: 0.85,
   beatMuted: false,
@@ -42,12 +36,20 @@ const INITIAL_MIX: MixSettings = {
   vocalMuted: false,
   vocalSolo: false,
   vocalPan: 0,
-  vocalPreset: 'clean',
-  vocalFxAmount: 65,
+  vocalPreset: DEFAULT_PRESET.id,
+  fx: cloneFxConfig(DEFAULT_PRESET.fx),
   manualOffsetMs: 0,
 };
 
 const EARPHONE_GUIDE_KEY = 'bvs_earphone_guide_seen_v1';
+
+function formatBarsBeatsTicks(sec: number, bpm: number): string {
+  const beatsTotal = (sec * Math.max(40, bpm)) / 60;
+  const bar = Math.floor(beatsTotal / 4) + 1;
+  const beat = Math.floor(beatsTotal % 4) + 1;
+  const ticks = Math.floor((beatsTotal % 1) * 960);
+  return `${String(bar).padStart(2, '0')} | ${beat} | ${String(ticks).padStart(3, '0')}`;
+}
 
 export function App() {
   const env = useMemo(() => detectBrowserEnvironment(), []);
@@ -72,12 +74,10 @@ export function App() {
   const [meter, setMeter] = useState<MeterData>({ rms: 0, peak: 0, clipped: false });
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Modals
   const [earphoneGuideOpen, setEarphoneGuideOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [proFeature, setProFeature] = useState<LockedProFeature | null>(null);
 
-  // Initialize AudioEngine & synthesize default BPM 90 test beat
   useEffect(() => {
     const engine = new BeatVocalAudioEngine(INITIAL_MIX, {
       onMeter: (m) => setMeter(m),
@@ -125,10 +125,10 @@ export function App() {
   const handleSelectBuiltinBeat = async (beatId: BuiltinBeatId) => {
     const engine = engineRef.current;
     if (!engine) return;
-    // Synchronous unlock inside user click handler
     engine.unlockContextSync();
     const meta = BUILTIN_BEATS.find((b) => b.id === beatId) ?? BUILTIN_BEATS[0];
     setActiveBeat(meta);
+    engine.setBpm(meta.bpm);
     setLoadingBeat(true);
     setErrorMsg(null);
     try {
@@ -178,15 +178,17 @@ export function App() {
     setMicArmed(ok);
   };
 
-  const handleTogglePlay = () => {
+  const handlePlay = () => {
     const engine = engineRef.current;
     if (!engine || !beatBuffer) return;
     engine.unlockContextSync();
-    if (transport === 'playing') {
-      void engine.stop();
-    } else {
-      engine.play();
-    }
+    engine.play();
+  };
+
+  const handleStop = () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    void engine.stop();
   };
 
   const beginRecordingFlow = async () => {
@@ -225,17 +227,21 @@ export function App() {
     void beginRecordingFlow();
   };
 
-  const handleSelectPreset = (preset: VocalPresetId) => {
-    const meta = VOCAL_PRESETS.find((p) => p.id === preset);
+  const handleSelectPreset = (presetId: Exclude<VocalPresetId, 'custom'>) => {
+    const meta = VOCAL_PRESETS.find((p) => p.id === presetId);
+    if (!meta) return;
     updateMix((prev) => ({
       ...prev,
-      vocalPreset: preset,
-      vocalFxAmount:
-        preset === 'raw'
-          ? 0
-          : prev.vocalPreset === 'raw'
-            ? (meta?.defaultAmount ?? 65)
-            : prev.vocalFxAmount,
+      vocalPreset: presetId,
+      fx: cloneFxConfig(meta.fx),
+    }));
+  };
+
+  const handleChangeFx = (updater: (prev: VocalFxConfig) => VocalFxConfig) => {
+    updateMix((prev) => ({
+      ...prev,
+      vocalPreset: 'custom',
+      fx: updater(prev.fx),
     }));
   };
 
@@ -245,61 +251,107 @@ export function App() {
     return engine.exportMp3(192, onProgress);
   };
 
-  const handleExportWav = async () => {
-    const engine = engineRef.current;
-    if (!engine) throw new Error('音声エンジンが初期化されていません。');
-    return engine.exportWav();
-  };
-
   return (
-    <div className="min-h-dvh bg-[#0b0d10] text-zinc-100 pb-28">
+    <div className="min-h-dvh bg-[#16191e] text-zinc-100 pb-24">
       <InAppBrowserBanner env={env} />
 
-      {/* Top Studio Header */}
-      <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-[#0b0d10]/90 backdrop-blur-md">
-        <div className="mx-auto flex max-w-2xl items-center justify-between gap-2 px-4 py-3">
-          <div className="min-w-0">
-            <h1 className="truncate text-sm font-bold tracking-wider text-zinc-100">
-              {CTA_CONFIG.brandName}
-            </h1>
-            <div className="mt-0.5 flex items-center gap-2 text-[11px] text-zinc-400">
-              <span className="inline-flex items-center gap-1 text-emerald-400">
-                <ShieldCheck className="h-3 w-3" />
-                完全ブラウザ処理
-              </span>
-              <span className="text-zinc-600">•</span>
-              <span className="font-mono-tabular">{(sampleRate / 1000).toFixed(1)}kHz</span>
+      {/* Pro Tools Style Top Transport & LCD Header */}
+      <header className="sticky top-0 z-30 border-b border-[#2d323b] bg-[#1c2026]/95 backdrop-blur-md">
+        <div className="mx-auto max-w-2xl px-3 py-2.5">
+          <div className="flex items-center justify-between gap-2">
+            {/* Brand + Session Label */}
+            <div className="min-w-0">
+              <h1 className="truncate text-[11px] font-bold tracking-[0.14em] text-zinc-200">
+                {CTA_CONFIG.brandName}
+              </h1>
+              <p className="text-[9px] text-zinc-500">SESSION / ローカル完結</p>
             </div>
-          </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setEarphoneGuideOpen(true)}
-              aria-label="イヤホンガイドを表示"
-              className="flex h-9 w-9 items-center justify-center rounded-lg border border-zinc-800 bg-[#14171c] text-zinc-300 transition hover:bg-zinc-800"
-            >
-              <Headphones className="h-4 w-4" />
-            </button>
+            {/* Recessed Green-White DAW LCD Counter */}
+            <div className="daw-lcd flex items-center gap-3 rounded-md border border-[#2f3540] px-3 py-1.5">
+              <div>
+                <div className="font-mono-tabular text-xs font-semibold tracking-wider text-emerald-200 sm:text-sm">
+                  {formatBarsBeatsTicks(currentTimeSec, activeBeat.bpm)}
+                </div>
+                <div className="text-[8px] tracking-widest text-zinc-500">
+                  BARS | BEATS | TICKS
+                </div>
+              </div>
+              <div className="hidden border-l border-[#2a303a] pl-2.5 sm:block">
+                <div className="font-mono-tabular text-[11px] font-medium text-zinc-300">
+                  {activeBeat.bpm.toFixed(1)} BPM
+                </div>
+                <div className="font-mono-tabular text-[9px] text-zinc-500">
+                  {(sampleRate / 1000).toFixed(1)} kHz
+                </div>
+              </div>
+            </div>
+
+            {/* Export MP3 Button */}
             <button
               id="open-export-modal-btn"
               type="button"
               onClick={() => setExportModalOpen(true)}
               disabled={!beatBuffer || transport === 'recording'}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-400 disabled:opacity-40"
+              className="daw-btn inline-flex items-center gap-1.5 rounded-md px-2.5 py-2 text-[11px] font-bold tracking-wide text-zinc-100 disabled:opacity-40"
             >
-              <Download className="h-3.5 w-3.5" />
-              <span>書き出し</span>
+              <Download className="h-3.5 w-3.5 text-amber-400" />
+              <span>EXPORT MP3</span>
             </button>
+          </div>
+
+          {/* Compact Beat Selector Strip */}
+          <div className="mt-2 flex items-center gap-2 border-t border-[#292e37] pt-2">
+            <Music2 className="h-3.5 w-3.5 shrink-0 text-[#d99b26]" />
+            <select
+              id="beat-selector"
+              value={activeBeat.source === 'builtin' ? activeBeat.id : 'custom'}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val === 'boombap-90' || val === 'night-trap-128') {
+                  void handleSelectBuiltinBeat(val);
+                }
+              }}
+              aria-label="ビート選択"
+              className="min-w-0 flex-1 truncate rounded border border-[#323844] bg-[#12151a] px-2 py-1 text-[11px] font-medium text-zinc-200 outline-none focus:border-sky-500/60"
+            >
+              {BUILTIN_BEATS.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name} — {b.bpm} BPM
+                </option>
+              ))}
+              {activeBeat.source === 'local' && (
+                <option value="custom">📁 {activeBeat.name}</option>
+              )}
+            </select>
+            <span className="font-mono-tabular text-[10px] text-zinc-400 sm:hidden">
+              {activeBeat.bpm} BPM
+            </span>
+            <button
+              id="load-local-beat-btn"
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="daw-btn inline-flex shrink-0 items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-zinc-200"
+            >
+              <FolderOpen className="h-3 w-3" />
+              <span>読込</span>
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="audio/*"
+              onChange={handleLocalBeatUpload}
+              className="hidden"
+            />
           </div>
         </div>
       </header>
 
-      <main className="mx-auto max-w-2xl space-y-3.5 px-4 pt-3.5">
+      <main className="mx-auto max-w-2xl space-y-3 px-3 pt-3">
         {errorMsg && (
           <div
             role="alert"
-            className="flex items-center justify-between gap-2 rounded-xl border border-red-500/40 bg-red-950/50 px-3.5 py-2.5 text-xs text-red-200"
+            className="flex items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-950/60 px-3 py-2 text-xs text-red-200"
           >
             <span>{errorMsg}</span>
             <button
@@ -312,207 +364,57 @@ export function App() {
           </div>
         )}
 
-        {/* Beat Selector & Local File Import */}
-        <section className="rounded-xl border border-zinc-800/80 bg-[#14171c] p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 items-center gap-2">
-              <Music2 className="h-4 w-4 shrink-0 text-amber-400" />
-              <select
-                id="beat-selector"
-                value={activeBeat.source === 'builtin' ? activeBeat.id : 'custom'}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (val === 'boombap-90' || val === 'night-trap-128') {
-                    void handleSelectBuiltinBeat(val);
-                  }
-                }}
-                aria-label="ビート選択"
-                className="min-w-0 flex-1 truncate rounded-lg border border-zinc-800 bg-[#0e1116] px-2.5 py-1.5 text-xs font-medium text-zinc-100 outline-none focus:border-amber-500/60"
-              >
-                {BUILTIN_BEATS.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name} — {b.bpm} BPM
-                  </option>
-                ))}
-                {activeBeat.source === 'local' && (
-                  <option value="custom">📁 {activeBeat.name}</option>
-                )}
-              </select>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <span className="rounded-md bg-zinc-800/90 px-2 py-1 font-mono-tabular text-[11px] font-medium text-amber-300">
-                {activeBeat.bpm} BPM
-              </span>
-              <button
-                id="load-local-beat-btn"
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700/80 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-                <span>ビート読込</span>
-              </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="audio/*"
-                onChange={handleLocalBeatUpload}
-                className="hidden"
-              />
-            </div>
-          </div>
-        </section>
-
-        {/* Multi-Track Waveform Timeline */}
+        {/* Pro Tools Edit-Window Multi-Track Timeline */}
         {loadingBeat ? (
-          <div className="flex h-[168px] items-center justify-center rounded-xl border border-zinc-800/90 bg-[#0e1116] text-xs text-zinc-400">
+          <div className="flex h-[176px] items-center justify-center rounded-lg border border-[#2d323b] bg-[#1c2026] text-xs text-zinc-400">
             <Loader2 className="mr-2 h-4 w-4 animate-spin text-amber-400" />
-            テストビートを生成中...
+            セッションを準備中...
           </div>
         ) : (
-          <WaveformCanvas
+          <EditTimeline
             beatBuffer={beatBuffer}
             vocalTake={vocalTake}
             bpm={activeBeat.bpm}
             currentTimeSec={currentTimeSec}
-            manualOffsetMs={mix.manualOffsetMs}
+            mix={mix}
+            micArmed={micArmed}
             isRecording={transport === 'recording'}
             onSeek={(t) => engineRef.current?.seek(t)}
+            onArmMic={handleArmMic}
+            onChangeMix={updateMix}
+            onClearVocal={() => engineRef.current?.clearVocalTake()}
           />
         )}
 
-        {/* Track Mixer Strip (Beat + Main Vocal) */}
-        <section className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-          {/* Beat Track Strip */}
-          <div className="rounded-xl border border-zinc-800/80 bg-[#14171c] p-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-amber-400">1. BEAT TRACK</span>
-              <button
-                id="beat-mute-btn"
-                type="button"
-                onClick={() => updateMix((p) => ({ ...p, beatMuted: !p.beatMuted }))}
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
-                  mix.beatMuted
-                    ? 'bg-red-500/20 text-red-300'
-                    : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
-                }`}
-              >
-                {mix.beatMuted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
-                M
-              </button>
-            </div>
-            <div className="mt-2.5 flex items-center gap-2.5">
-              <span className="w-8 text-[11px] text-zinc-400">VOL</span>
-              <input
-                id="beat-volume-slider"
-                type="range"
-                min={0}
-                max={1.2}
-                step={0.01}
-                value={mix.beatVolume}
-                onChange={(e) => updateMix((p) => ({ ...p, beatVolume: Number(e.target.value) }))}
-                aria-label="ビート音量"
-                className="studio-slider amber flex-1"
-              />
-              <span className="w-9 text-right font-mono-tabular text-[11px] text-zinc-300">
-                {Math.round(mix.beatVolume * 100)}%
-              </span>
-            </div>
-          </div>
+        {/* Side-by-Side Input Meter & Timing Offset */}
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <InputMeter micArmed={micArmed} meter={meter} onArmMic={handleArmMic} />
+          <LatencyControl
+            latencyInfo={latencyInfo}
+            manualOffsetMs={mix.manualOffsetMs}
+            onChangeOffset={(ms) => updateMix((p) => ({ ...p, manualOffsetMs: ms }))}
+          />
+        </div>
 
-          {/* Main Vocal Track Strip */}
-          <div className="rounded-xl border border-zinc-800/80 bg-[#14171c] p-3">
-            <div className="flex items-center justify-between gap-1.5">
-              <span className="text-xs font-semibold text-sky-400">2. MAIN VOCAL</span>
-              <div className="flex items-center gap-1">
-                <button
-                  id="vocal-mute-btn"
-                  type="button"
-                  onClick={() => updateMix((p) => ({ ...p, vocalMuted: !p.vocalMuted }))}
-                  className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
-                    mix.vocalMuted
-                      ? 'bg-red-500/20 text-red-300'
-                      : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
-                  }`}
-                >
-                  M
-                </button>
-                <button
-                  id="vocal-solo-btn"
-                  type="button"
-                  onClick={() => updateMix((p) => ({ ...p, vocalSolo: !p.vocalSolo }))}
-                  className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
-                    mix.vocalSolo
-                      ? 'bg-amber-500/25 text-amber-300'
-                      : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
-                  }`}
-                >
-                  S
-                </button>
-                {vocalTake && (
-                  <button
-                    id="vocal-clear-btn"
-                    type="button"
-                    onClick={() => engineRef.current?.clearVocalTake()}
-                    aria-label="録音テイクを削除"
-                    className="rounded-md bg-zinc-800 p-1 text-zinc-400 transition hover:bg-red-500/20 hover:text-red-300"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
-            </div>
-            <div className="mt-2.5 flex items-center gap-2.5">
-              <span className="w-8 text-[11px] text-zinc-400">VOL</span>
-              <input
-                id="vocal-volume-slider"
-                type="range"
-                min={0}
-                max={1.5}
-                step={0.01}
-                value={mix.vocalVolume}
-                onChange={(e) => updateMix((p) => ({ ...p, vocalVolume: Number(e.target.value) }))}
-                aria-label="ボーカル音量"
-                className="studio-slider sky flex-1"
-              />
-              <span className="w-9 text-right font-mono-tabular text-[11px] text-zinc-300">
-                {Math.round(mix.vocalVolume * 100)}%
-              </span>
-            </div>
-          </div>
-        </section>
-
-        {/* Microphone Input Meter (Pre-rec clipping check) */}
-        <InputMeter micArmed={micArmed} meter={meter} onArmMic={handleArmMic} />
-
-        {/* Timing / Latency Fine-Tuning (-200ms to +200ms) */}
-        <LatencyControl
-          latencyInfo={latencyInfo}
-          manualOffsetMs={mix.manualOffsetMs}
-          onChangeOffset={(ms) => updateMix((p) => ({ ...p, manualOffsetMs: ms }))}
-        />
-
-        {/* Non-Destructive Vocal FX Rack & Locked Pro Items */}
+        {/* Vocal Presets + Modular 6-Slot Inserts */}
         <EffectRack
           preset={mix.vocalPreset}
-          amount={mix.vocalFxAmount}
+          fx={mix.fx}
           onSelectPreset={handleSelectPreset}
-          onChangeAmount={(amount) => updateMix((p) => ({ ...p, vocalFxAmount: amount }))}
+          onChangeFx={handleChangeFx}
           onOpenProFeature={(feat) => setProFeature(feat)}
         />
       </main>
 
-      {/* Bottom Sticky Transport Bar */}
+      {/* Bottom Sticky Pro Tools Transport */}
       <TransportBar
         transport={transport}
-        currentTimeSec={currentTimeSec}
-        durationSec={beatBuffer?.duration ?? 0}
-        bpm={activeBeat.bpm}
         disabled={loadingBeat || !beatBuffer}
         onRewind={() => engineRef.current?.seek(0)}
-        onTogglePlay={handleTogglePlay}
+        onPlay={handlePlay}
+        onStop={handleStop}
         onToggleRecord={handleToggleRecord}
+        onOpenEarphoneGuide={() => setEarphoneGuideOpen(true)}
       />
 
       {/* Modals */}
@@ -528,7 +430,6 @@ export function App() {
         hasVocal={vocalTake !== null}
         sampleRate={sampleRate}
         onExportMp3={handleExportMp3}
-        onExportWav={handleExportWav}
         onClose={() => setExportModalOpen(false)}
       />
     </div>

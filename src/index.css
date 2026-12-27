@@ -9,8 +9,8 @@
   html,
   body {
     font-family: var(--font-sans);
-    background-color: #0b0d10;
-    color: #f4f4f5;
+    background-color: #16191e;
+    color: #e4e7ec;
     overscroll-behavior-y: none;
     -webkit-tap-highlight-color: transparent;
   }
@@ -21,55 +21,69 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Tactile studio range slider */
-input[type='range'].studio-slider {
+/* Pro Tools inspired recessed LCD display */
+.daw-lcd {
+  background: linear-gradient(180deg, #0d1014 0%, #12161c 100%);
+  box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.7), 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* Pro Tools metallic hardware button */
+.daw-btn {
+  background: linear-gradient(180deg, #2d323b 0%, #23272f 100%);
+  border: 1px solid #3c434f;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+.daw-btn:hover:not(:disabled) {
+  background: linear-gradient(180deg, #353b46 0%, #282d36 100%);
+}
+
+.daw-btn:active:not(:disabled) {
+  background: linear-gradient(180deg, #1f232a 0%, #272c35 100%);
+}
+
+/* Pro Tools inspired horizontal DAW fader */
+input[type='range'].daw-fader {
   -webkit-appearance: none;
   appearance: none;
   background: transparent;
   cursor: pointer;
 }
 
-input[type='range'].studio-slider::-webkit-slider-runnable-track {
-  height: 6px;
-  border-radius: 999px;
-  background: #272b33;
+input[type='range'].daw-fader::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: #0d1014;
+  border: 1px solid #2b3039;
 }
 
-input[type='range'].studio-slider::-webkit-slider-thumb {
+input[type='range'].daw-fader::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  height: 18px;
-  width: 18px;
-  border-radius: 999px;
-  background: #f4f4f5;
-  border: 2px solid #0b0d10;
-  margin-top: -6px;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
-  transition: transform 0.12s ease;
+  height: 16px;
+  width: 11px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #7d8696 0%, #525965 50%, #3d434d 100%);
+  border: 1px solid #12151a;
+  margin-top: -7px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.35);
 }
 
-input[type='range'].studio-slider::-webkit-slider-thumb:active {
-  transform: scale(1.12);
+input[type='range'].daw-fader:disabled::-webkit-slider-thumb {
+  opacity: 0.4;
 }
 
-input[type='range'].studio-slider.amber::-webkit-slider-thumb {
-  background: #f59e0b;
+input[type='range'].daw-fader::-moz-range-track {
+  height: 4px;
+  border-radius: 2px;
+  background: #0d1014;
+  border: 1px solid #2b3039;
 }
 
-input[type='range'].studio-slider.sky::-webkit-slider-thumb {
-  background: #38bdf8;
-}
-
-input[type='range'].studio-slider::-moz-range-track {
-  height: 6px;
-  border-radius: 999px;
-  background: #272b33;
-}
-
-input[type='range'].studio-slider::-moz-range-thumb {
-  height: 18px;
-  width: 18px;
-  border-radius: 999px;
-  background: #f4f4f5;
-  border: 2px solid #0b0d10;
+input[type='range'].daw-fader::-moz-range-thumb {
+  height: 16px;
+  width: 11px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #7d8696 0%, #525965 50%, #3d434d 100%);
+  border: 1px solid #12151a;
 }

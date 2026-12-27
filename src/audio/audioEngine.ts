@@ -1,6 +1,10 @@
-import { createVocalFxChain, type VocalFxChainHandle } from './fxChain';
+import {
+  applyNoiseGateToSamples,
+  createVocalFxChain,
+  type VocalFxChainHandle,
+} from './fxChain';
 import { generateTestBeatBuffer } from './testBeatGenerator';
-import { renderMixToMp3, renderMixToWav, type ExportResult } from './wavExporter';
+import { renderMixToMp3, type ExportResult } from './wavExporter';
 import type {
   BuiltinBeatId,
   LatencyInfo,
@@ -22,14 +26,6 @@ export interface AudioEngineCallbacks {
   onError?: (message: string) => void;
 }
 
-/**
- * Core Web Audio engine managing:
- * - Single dynamic sampleRate AudioContext (unlocked synchronously on user gesture)
- * - AudioWorkletNode raw Float32 PCM recording (MediaRecorder strictly unused)
- * - Built-in synthesized test beats & local audio file beat loading
- * - Non-destructive vocal FX playback with automatic + manual latency offset
- * - Real-time input level metering before & during recording
- */
 export class BeatVocalAudioEngine {
   private ctx: AudioContext | null = null;
   private workletLoaded = false;
@@ -62,6 +58,7 @@ export class BeatVocalAudioEngine {
   private currentPositionSec = 0;
   private rafId: number | null = null;
   private mix: MixSettings;
+  private bpm = 90;
   private callbacks: AudioEngineCallbacks;
 
   constructor(initialMix: MixSettings, callbacks: AudioEngineCallbacks) {
@@ -69,10 +66,6 @@ export class BeatVocalAudioEngine {
     this.callbacks = callbacks;
   }
 
-  /**
-   * Synchronously creates and resumes AudioContext inside a user gesture handler.
-   * Essential for iOS Safari / Android Chrome autoplay policies.
-   */
   public unlockContextSync(): AudioContext {
     if (!this.ctx) {
       const AudioCtx =
@@ -81,9 +74,9 @@ export class BeatVocalAudioEngine {
       this.ctx = new AudioCtx({ latencyHint: 'interactive' });
 
       this.masterLimiter = this.ctx.createDynamicsCompressor();
-      this.masterLimiter.threshold.value = -1.5;
-      this.masterLimiter.knee.value = 3;
-      this.masterLimiter.ratio.value = 12;
+      this.masterLimiter.threshold.value = -2.0;
+      this.masterLimiter.knee.value = 4;
+      this.masterLimiter.ratio.value = 14;
       this.masterLimiter.attack.value = 0.002;
       this.masterLimiter.release.value = 0.08;
       this.masterLimiter.connect(this.ctx.destination);
@@ -91,11 +84,7 @@ export class BeatVocalAudioEngine {
       this.beatGainNode = this.ctx.createGain();
       this.beatGainNode.connect(this.masterLimiter);
 
-      this.vocalFxChain = createVocalFxChain(
-        this.ctx,
-        this.mix.vocalPreset,
-        this.mix.vocalFxAmount
-      );
+      this.vocalFxChain = createVocalFxChain(this.ctx, this.mix.fx, this.bpm);
       this.vocalGainNode = this.ctx.createGain();
       this.vocalPannerNode = this.ctx.createStereoPanner();
 
@@ -109,22 +98,18 @@ export class BeatVocalAudioEngine {
     }
 
     if (this.ctx.state === 'suspended') {
-      // Called synchronously within user interaction event
       void this.ctx.resume();
     }
     return this.ctx;
   }
 
+  public setBpm(bpm: number): void {
+    this.bpm = Math.max(40, Math.min(240, bpm));
+    this.vocalFxChain?.update(this.mix.fx, this.bpm);
+  }
+
   public getSampleRate(): number {
     return this.ctx?.sampleRate ?? 48000;
-  }
-
-  public getBeatBuffer(): AudioBuffer | null {
-    return this.beatBuffer;
-  }
-
-  public getVocalTake(): VocalTake | null {
-    return this.vocalTake;
   }
 
   public getDurationSec(): number {
@@ -132,9 +117,8 @@ export class BeatVocalAudioEngine {
   }
 
   public getLatencyInfo(): LatencyInfo {
-    const baseMs = Math.round(((this.ctx?.baseLatency ?? 0) * 1000) * 10) / 10;
-    const outputMs = Math.round(((this.ctx?.outputLatency ?? 0) * 1000) * 10) / 10;
-    // Use measured base+output latency; fallback to conservative 0ms if browser reports 0
+    const baseMs = Math.round((this.ctx?.baseLatency ?? 0) * 1000 * 10) / 10;
+    const outputMs = Math.round((this.ctx?.outputLatency ?? 0) * 1000 * 10) / 10;
     const autoOffsetMs = Math.round(baseMs + outputMs);
     return {
       baseLatencyMs: baseMs,
@@ -147,22 +131,18 @@ export class BeatVocalAudioEngine {
     this.callbacks.onLatencyInfo?.(this.getLatencyInfo());
   }
 
-  /**
-   * Loads one of the built-in synthesized test beats at the active AudioContext sampleRate.
-   */
   public async loadBuiltinBeat(beatId: BuiltinBeatId): Promise<AudioBuffer> {
     const ctx = this.unlockContextSync();
     this.stop();
+    this.bpm = beatId === 'boombap-90' ? 90 : 128;
     const buffer = await generateTestBeatBuffer(beatId, ctx.sampleRate);
     this.beatBuffer = buffer;
     this.currentPositionSec = 0;
+    this.vocalFxChain?.update(this.mix.fx, this.bpm);
     this.callbacks.onTimeUpdate?.(0);
     return buffer;
   }
 
-  /**
-   * Loads a user-provided local audio file (WAV/MP3/M4A/OGG) completely client-side.
-   */
   public async loadLocalBeatFile(file: File): Promise<AudioBuffer> {
     const ctx = this.unlockContextSync();
     this.stop();
@@ -174,10 +154,6 @@ export class BeatVocalAudioEngine {
     return decoded;
   }
 
-  /**
-   * Requests microphone permission with all speech/call DSP disabled
-   * and connects it to the AudioWorkletNode for live input metering & PCM capture.
-   */
   public async armMicrophone(): Promise<boolean> {
     const ctx = this.unlockContextSync();
     setAudioSessionMode('play-and-record');
@@ -194,7 +170,6 @@ export class BeatVocalAudioEngine {
     }
 
     try {
-      // Strictly disable all voice/call processing & force mono to reduce load
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: false,
@@ -218,7 +193,6 @@ export class BeatVocalAudioEngine {
         channelCount: 1,
       });
 
-      // Zero-gain sink keeps the worklet active in all browsers while keeping monitoring OFF
       this.silentSink = ctx.createGain();
       this.silentSink.gain.value = 0;
 
@@ -256,13 +230,6 @@ export class BeatVocalAudioEngine {
     }
   }
 
-  public isMicArmed(): boolean {
-    return Boolean(this.recorderWorklet && this.mediaStream?.active);
-  }
-
-  /**
-   * Starts playback from `startSec` (or current playhead position).
-   */
   public play(startSec?: number): void {
     if (!this.beatBuffer) return;
     const ctx = this.unlockContextSync();
@@ -287,10 +254,6 @@ export class BeatVocalAudioEngine {
     this.startPlayheadLoop();
   }
 
-  /**
-   * Starts vocal recording while playing the beat track.
-   * Monitoring of the live microphone is OFF by default.
-   */
   public async startRecording(startSec?: number): Promise<boolean> {
     if (!this.beatBuffer) return false;
     const ctx = this.unlockContextSync();
@@ -317,7 +280,6 @@ export class BeatVocalAudioEngine {
     this.recordedSampleCount = 0;
     this.recordingStartTimelineSec = targetStart;
 
-    // Start beat playback (mute old vocal take while recording new main take)
     this.startPlaybackGraph(ctx, targetStart, false);
     this.recorderWorklet.port.postMessage({ type: 'start' });
 
@@ -327,10 +289,6 @@ export class BeatVocalAudioEngine {
     return true;
   }
 
-  /**
-   * Stops playback or recording. If recording, flushes PCM from AudioWorklet
-   * and applies automatic latency compensation.
-   */
   public stop(): Promise<VocalTake | null> {
     const wasRecording = this.transport === 'recording';
     this.stopSourcesOnly();
@@ -364,7 +322,7 @@ export class BeatVocalAudioEngine {
 
   public clearVocalTake(): void {
     if (this.transport === 'playing') {
-      this.stop();
+      void this.stop();
     }
     this.vocalTake = null;
     this.callbacks.onTakeRecorded?.(null as unknown as VocalTake);
@@ -372,26 +330,18 @@ export class BeatVocalAudioEngine {
 
   public updateMix(next: MixSettings): void {
     const prevManualOffset = this.mix.manualOffsetMs;
+    const prevGate = this.mix.fx.gate;
+    const gateChanged =
+      prevGate.enabled !== next.fx.gate.enabled ||
+      prevGate.thresholdDb !== next.fx.gate.thresholdDb ||
+      prevGate.releaseMs !== next.fx.gate.releaseMs;
+
     this.mix = { ...next };
     this.applyMixNodes();
 
-    // If latency slider moved while playing, reschedule playback cleanly at current position
-    if (this.transport === 'playing' && prevManualOffset !== next.manualOffsetMs) {
+    if (this.transport === 'playing' && (prevManualOffset !== next.manualOffsetMs || gateChanged)) {
       this.play(this.currentPositionSec);
     }
-  }
-
-  public async exportWav(): Promise<ExportResult> {
-    if (!this.beatBuffer) {
-      throw new Error('ビートが読み込まれていません。');
-    }
-    const sampleRate = this.getSampleRate();
-    return renderMixToWav({
-      beatBuffer: this.beatBuffer,
-      vocalTake: this.vocalTake,
-      mix: this.mix,
-      sampleRate,
-    });
   }
 
   public async exportMp3(
@@ -407,6 +357,7 @@ export class BeatVocalAudioEngine {
         beatBuffer: this.beatBuffer,
         vocalTake: this.vocalTake,
         mix: this.mix,
+        bpm: this.bpm,
         sampleRate,
       },
       kbps,
@@ -437,7 +388,7 @@ export class BeatVocalAudioEngine {
     this.vocalGainNode.gain.setTargetAtTime(vocalAudible ? this.mix.vocalVolume : 0, now, 0.015);
     this.vocalPannerNode.pan.setTargetAtTime(this.mix.vocalPan, now, 0.015);
 
-    this.vocalFxChain?.update(this.mix.vocalPreset, this.mix.vocalFxAmount);
+    this.vocalFxChain?.update(this.mix.fx, this.bpm);
   }
 
   private startPlaybackGraph(
@@ -447,11 +398,10 @@ export class BeatVocalAudioEngine {
   ): void {
     if (!this.beatBuffer || !this.beatGainNode) return;
 
-    const startAt = ctx.currentTime + 0.02; // tiny lookahead for tight beat/vocal sync
+    const startAt = ctx.currentTime + 0.02;
     this.playbackOriginCtxTime = startAt;
     this.playbackOriginTimelineSec = timelineStartSec;
 
-    // 1. Beat source
     const beatSrc = ctx.createBufferSource();
     beatSrc.buffer = this.beatBuffer;
     beatSrc.connect(this.beatGainNode);
@@ -469,14 +419,14 @@ export class BeatVocalAudioEngine {
     };
     this.activeBeatSource = beatSrc;
 
-    // 2. Vocal source (non-destructive FX + auto/manual latency offset)
     if (includeVocal && this.vocalTake && this.vocalFxChain) {
-      const vocalBuffer = ctx.createBuffer(
-        1,
-        this.vocalTake.samples.length,
-        this.vocalTake.sampleRate
+      const gatedSamples = applyNoiseGateToSamples(
+        this.vocalTake.samples,
+        this.vocalTake.sampleRate,
+        this.mix.fx.gate
       );
-      vocalBuffer.copyToChannel(new Float32Array(this.vocalTake.samples), 0);
+      const vocalBuffer = ctx.createBuffer(1, gatedSamples.length, this.vocalTake.sampleRate);
+      vocalBuffer.copyToChannel(gatedSamples, 0);
 
       const vocalSrc = ctx.createBufferSource();
       vocalSrc.buffer = vocalBuffer;
@@ -511,7 +461,6 @@ export class BeatVocalAudioEngine {
       return;
     }
 
-    // Merge Float32 PCM chunks into a single contiguous mono buffer
     const merged = new Float32Array(this.recordedSampleCount);
     let offset = 0;
     for (const chunk of this.recordedChunks) {
@@ -545,7 +494,7 @@ export class BeatVocalAudioEngine {
         this.activeBeatSource.stop();
         this.activeBeatSource.disconnect();
       } catch {
-        // Ignore already stopped source
+        // Ignore
       }
       this.activeBeatSource = null;
     }
