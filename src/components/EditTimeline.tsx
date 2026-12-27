@@ -3,7 +3,8 @@ import { Trash2 } from 'lucide-react';
 import type { MixSettings, VocalTake } from '../audio/types';
 
 interface EditTimelineProps {
-  beatBuffer: AudioBuffer | null;
+  beatPeaks: Float32Array | null;
+  beatDurationSec: number;
   vocalTake: VocalTake | null;
   bpm: number;
   currentTimeSec: number;
@@ -22,7 +23,8 @@ interface EditTimelineProps {
  * Right side: Canvas 2D bar/beat ruler + dual-lane waveform + seekable playhead
  */
 export function EditTimeline({
-  beatBuffer,
+  beatPeaks,
+  beatDurationSec,
   vocalTake,
   bpm,
   currentTimeSec,
@@ -37,32 +39,7 @@ export function EditTimeline({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const waveContainerRef = useRef<HTMLDivElement | null>(null);
 
-  const beatPeaksRef = useRef<Float32Array | null>(null);
   const vocalPeaksRef = useRef<Float32Array | null>(null);
-
-  useEffect(() => {
-    if (!beatBuffer) {
-      beatPeaksRef.current = null;
-      return;
-    }
-    const numBins = 320;
-    const ch0 = beatBuffer.getChannelData(0);
-    const ch1 = beatBuffer.numberOfChannels > 1 ? beatBuffer.getChannelData(1) : ch0;
-    const step = Math.max(1, Math.floor(ch0.length / numBins));
-    const peaks = new Float32Array(numBins);
-
-    for (let i = 0; i < numBins; i++) {
-      const start = i * step;
-      const end = Math.min(ch0.length, start + step);
-      let max = 0;
-      for (let j = start; j < end; j += 4) {
-        const v = Math.max(Math.abs(ch0[j]), Math.abs(ch1[j]));
-        if (v > max) max = v;
-      }
-      peaks[i] = max;
-    }
-    beatPeaksRef.current = peaks;
-  }, [beatBuffer]);
 
   useEffect(() => {
     if (!vocalTake || vocalTake.samples.length === 0) {
@@ -112,7 +89,7 @@ export function EditTimeline({
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    const duration = beatBuffer?.duration ?? 16;
+    const duration = beatDurationSec > 0 ? beatDurationSec : 16;
 
     // Ruler
     ctx.fillStyle = '#181c22';
@@ -190,7 +167,6 @@ export function EditTimeline({
     // Track 1: Beat Waveform
     const beatCenterY = rulerHeight + laneHeight / 2;
     const beatMaxAmp = laneHeight * 0.42;
-    const beatPeaks = beatPeaksRef.current;
 
     if (beatPeaks) {
       const barW = width / beatPeaks.length;
@@ -256,14 +232,14 @@ export function EditTimeline({
     ctx.fill();
 
     ctx.restore();
-  }, [beatBuffer, vocalTake, bpm, currentTimeSec, mix, isRecording]);
+  }, [beatPeaks, beatDurationSec, vocalTake, bpm, currentTimeSec, mix, isRecording]);
 
   const handlePointer = (clientX: number) => {
     const container = waveContainerRef.current;
-    if (!container || !beatBuffer) return;
+    if (!container || beatDurationSec <= 0) return;
     const rect = container.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    onSeek(ratio * beatBuffer.duration);
+    onSeek(ratio * beatDurationSec);
   };
 
   return (

@@ -3,7 +3,11 @@ import {
   createVocalFxChain,
   type VocalFxChainHandle,
 } from './fxChain';
-import { generateTestBeatBuffer } from './testBeatGenerator';
+import {
+  extractPeaksSafely,
+  synthesizeTestBeatPcm,
+  type SynthesizedBeatData,
+} from './testBeatGenerator';
 import { renderMixToMp3, type ExportResult } from './wavExporter';
 import type {
   BuiltinBeatId,
@@ -15,6 +19,12 @@ import type {
 } from './types';
 import { setAudioSessionMode } from '../platform/audioSession';
 import { wakeLockManager } from '../platform/wakeLock';
+
+export interface LoadedBeatSummary {
+  durationSec: number;
+  peaks: Float32Array;
+  sampleRate: number;
+}
 
 export interface AudioEngineCallbacks {
   onMeter?: (meter: MeterData) => void;
@@ -40,8 +50,13 @@ export class BeatVocalAudioEngine {
   private recordingStartTimelineSec = 0;
   private stopResolve: ((take: VocalTake | null) => void) | null = null;
 
-  // Playback graph
+  // Beat storage (pending builtin synth until first user gesture unlocks AudioContext on Safari)
+  private pendingBuiltinBeatId: BuiltinBeatId | null = 'boombap-90';
+  private cachedSynth: SynthesizedBeatData | null = null;
   private beatBuffer: AudioBuffer | null = null;
+  private beatDurationSec = 0;
+
+  // Playback graph
   private vocalTake: VocalTake | null = null;
   private activeBeatSource: AudioBufferSourceNode | null = null;
   private activeVocalSource: AudioBufferSourceNode | null = null;
@@ -66,12 +81,19 @@ export class BeatVocalAudioEngine {
     this.callbacks = callbacks;
   }
 
+  /**
+   * Creates and unlocks AudioContext strictly inside a user gesture handler.
+   * Sets iOS audioSession to 'playback' BEFORE constructing AudioContext and
+   * omits latencyHint:'interactive' so Safari never suffers HAL buffer crackling.
+   */
   public unlockContextSync(): AudioContext {
     if (!this.ctx) {
+      setAudioSessionMode('playback');
+
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx({ latencyHint: 'interactive' });
+      this.ctx = new AudioCtx();
 
       this.masterLimiter = this.ctx.createDynamicsCompressor();
       this.masterLimiter.threshold.value = -2.0;
@@ -100,7 +122,56 @@ export class BeatVocalAudioEngine {
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
     }
+
+    this.ensureBeatBufferReady(this.ctx);
     return this.ctx;
+  }
+
+  /**
+   * Prepares a built-in test beat in pure JS WITHOUT creating an AudioContext yet.
+   * This allows the waveform to display immediately on page load while respecting
+   * Safari's strict user-gesture AudioContext initialization rule.
+   */
+  public prepareBuiltinBeat(beatId: BuiltinBeatId): LoadedBeatSummary {
+    this.stop();
+    this.bpm = beatId === 'boombap-90' ? 90 : 128;
+    this.pendingBuiltinBeatId = beatId;
+    const sr = this.ctx?.sampleRate ?? 48000;
+    const synth = synthesizeTestBeatPcm(beatId, sr);
+    this.cachedSynth = synth;
+    this.beatDurationSec = synth.durationSec;
+    this.beatBuffer = null;
+
+    if (this.ctx) {
+      this.ensureBeatBufferReady(this.ctx);
+      this.vocalFxChain?.update(this.mix.fx, this.bpm);
+    }
+
+    this.currentPositionSec = 0;
+    this.callbacks.onTimeUpdate?.(0);
+
+    return {
+      durationSec: synth.durationSec,
+      peaks: synth.peaks,
+      sampleRate: sr,
+    };
+  }
+
+  private ensureBeatBufferReady(ctx: AudioContext): AudioBuffer | null {
+    if (this.beatBuffer) return this.beatBuffer;
+    if (!this.pendingBuiltinBeatId) return null;
+
+    // Re-synthesize cleanly at the exact runtime ctx.sampleRate if needed
+    if (!this.cachedSynth || this.cachedSynth.sampleRate !== ctx.sampleRate) {
+      this.cachedSynth = synthesizeTestBeatPcm(this.pendingBuiltinBeatId, ctx.sampleRate);
+    }
+
+    const buf = ctx.createBuffer(2, this.cachedSynth.left.length, ctx.sampleRate);
+    buf.copyToChannel(this.cachedSynth.left, 0);
+    buf.copyToChannel(this.cachedSynth.right, 1);
+    this.beatBuffer = buf;
+    this.beatDurationSec = buf.duration;
+    return buf;
   }
 
   public setBpm(bpm: number): void {
@@ -109,11 +180,11 @@ export class BeatVocalAudioEngine {
   }
 
   public getSampleRate(): number {
-    return this.ctx?.sampleRate ?? 48000;
+    return this.ctx?.sampleRate ?? this.cachedSynth?.sampleRate ?? 48000;
   }
 
   public getDurationSec(): number {
-    return this.beatBuffer?.duration ?? 0;
+    return this.beatBuffer?.duration ?? this.beatDurationSec;
   }
 
   public getLatencyInfo(): LatencyInfo {
@@ -131,27 +202,27 @@ export class BeatVocalAudioEngine {
     this.callbacks.onLatencyInfo?.(this.getLatencyInfo());
   }
 
-  public async loadBuiltinBeat(beatId: BuiltinBeatId): Promise<AudioBuffer> {
-    const ctx = this.unlockContextSync();
-    this.stop();
-    this.bpm = beatId === 'boombap-90' ? 90 : 128;
-    const buffer = await generateTestBeatBuffer(beatId, ctx.sampleRate);
-    this.beatBuffer = buffer;
-    this.currentPositionSec = 0;
-    this.vocalFxChain?.update(this.mix.fx, this.bpm);
-    this.callbacks.onTimeUpdate?.(0);
-    return buffer;
-  }
-
-  public async loadLocalBeatFile(file: File): Promise<AudioBuffer> {
+  /**
+   * Decodes a user-provided local audio file (WAV/MP3/M4A/OGG) and extracts
+   * waveform peaks via copyFromChannel() so Safari never mutates the playback AudioBuffer.
+   */
+  public async loadLocalBeatFile(file: File): Promise<LoadedBeatSummary> {
     const ctx = this.unlockContextSync();
     this.stop();
     const arrayBuffer = await file.arrayBuffer();
     const decoded = await ctx.decodeAudioData(arrayBuffer);
+    this.pendingBuiltinBeatId = null;
+    this.cachedSynth = null;
     this.beatBuffer = decoded;
+    this.beatDurationSec = decoded.duration;
     this.currentPositionSec = 0;
     this.callbacks.onTimeUpdate?.(0);
-    return decoded;
+
+    return {
+      durationSec: decoded.duration,
+      peaks: extractPeaksSafely(decoded, 320),
+      sampleRate: decoded.sampleRate,
+    };
   }
 
   public async armMicrophone(): Promise<boolean> {
@@ -231,8 +302,10 @@ export class BeatVocalAudioEngine {
   }
 
   public play(startSec?: number): void {
-    if (!this.beatBuffer) return;
     const ctx = this.unlockContextSync();
+    const beat = this.ensureBeatBufferReady(ctx);
+    if (!beat) return;
+
     if (ctx.state === 'suspended') {
       void ctx.resume();
     }
@@ -243,20 +316,21 @@ export class BeatVocalAudioEngine {
 
     const targetStart =
       typeof startSec === 'number'
-        ? Math.max(0, Math.min(startSec, this.beatBuffer.duration))
-        : this.currentPositionSec >= this.beatBuffer.duration - 0.05
+        ? Math.max(0, Math.min(startSec, beat.duration))
+        : this.currentPositionSec >= beat.duration - 0.05
           ? 0
           : this.currentPositionSec;
 
-    this.startPlaybackGraph(ctx, targetStart, true);
+    this.startPlaybackGraph(ctx, beat, targetStart, true);
     this.transport = 'playing';
     this.callbacks.onTransportChange?.('playing');
     this.startPlayheadLoop();
   }
 
   public async startRecording(startSec?: number): Promise<boolean> {
-    if (!this.beatBuffer) return false;
     const ctx = this.unlockContextSync();
+    const beat = this.ensureBeatBufferReady(ctx);
+    if (!beat) return false;
 
     const armed = await this.armMicrophone();
     if (!armed || !this.recorderWorklet) return false;
@@ -271,8 +345,8 @@ export class BeatVocalAudioEngine {
 
     const targetStart =
       typeof startSec === 'number'
-        ? Math.max(0, Math.min(startSec, this.beatBuffer.duration))
-        : this.currentPositionSec >= this.beatBuffer.duration - 0.05
+        ? Math.max(0, Math.min(startSec, beat.duration))
+        : this.currentPositionSec >= beat.duration - 0.05
           ? 0
           : this.currentPositionSec;
 
@@ -280,7 +354,7 @@ export class BeatVocalAudioEngine {
     this.recordedSampleCount = 0;
     this.recordingStartTimelineSec = targetStart;
 
-    this.startPlaybackGraph(ctx, targetStart, false);
+    this.startPlaybackGraph(ctx, beat, targetStart, false);
     this.recorderWorklet.port.postMessage({ type: 'start' });
 
     this.transport = 'recording';
@@ -348,13 +422,15 @@ export class BeatVocalAudioEngine {
     kbps = 192,
     onProgress?: (percent: number) => void
   ): Promise<ExportResult> {
-    if (!this.beatBuffer) {
+    const ctx = this.unlockContextSync();
+    const beat = this.ensureBeatBufferReady(ctx);
+    if (!beat) {
       throw new Error('ビートが読み込まれていません。');
     }
     const sampleRate = this.getSampleRate();
     return renderMixToMp3(
       {
-        beatBuffer: this.beatBuffer,
+        beatBuffer: beat,
         vocalTake: this.vocalTake,
         mix: this.mix,
         bpm: this.bpm,
@@ -393,19 +469,20 @@ export class BeatVocalAudioEngine {
 
   private startPlaybackGraph(
     ctx: AudioContext,
+    beat: AudioBuffer,
     timelineStartSec: number,
     includeVocal: boolean
   ): void {
-    if (!this.beatBuffer || !this.beatGainNode) return;
+    if (!this.beatGainNode) return;
 
     const startAt = ctx.currentTime + 0.02;
     this.playbackOriginCtxTime = startAt;
     this.playbackOriginTimelineSec = timelineStartSec;
 
     const beatSrc = ctx.createBufferSource();
-    beatSrc.buffer = this.beatBuffer;
+    beatSrc.buffer = beat;
     beatSrc.connect(this.beatGainNode);
-    const beatRemaining = Math.max(0, this.beatBuffer.duration - timelineStartSec);
+    const beatRemaining = Math.max(0, beat.duration - timelineStartSec);
     beatSrc.start(startAt, timelineStartSec, beatRemaining);
     beatSrc.onended = () => {
       if (this.activeBeatSource === beatSrc) {

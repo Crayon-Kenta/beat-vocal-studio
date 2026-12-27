@@ -57,7 +57,8 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [activeBeat, setActiveBeat] = useState<BeatMetadata>(BUILTIN_BEATS[0]);
-  const [beatBuffer, setBeatBuffer] = useState<AudioBuffer | null>(null);
+  const [beatPeaks, setBeatPeaks] = useState<Float32Array | null>(null);
+  const [beatDurationSec, setBeatDurationSec] = useState(0);
   const [loadingBeat, setLoadingBeat] = useState(true);
 
   const [vocalTake, setVocalTake] = useState<VocalTake | null>(null);
@@ -90,25 +91,19 @@ export function App() {
     });
     engineRef.current = engine;
 
-    let cancelled = false;
-    setLoadingBeat(true);
-    engine
-      .loadBuiltinBeat('boombap-90')
-      .then((buf) => {
-        if (!cancelled) {
-          setBeatBuffer(buf);
-          setSampleRate(engine.getSampleRate());
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setErrorMsg('テストビートの生成に失敗しました。');
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingBeat(false);
-      });
+    // Prepare test beat PCM in pure JS without creating AudioContext before user gesture
+    try {
+      const summary = engine.prepareBuiltinBeat('boombap-90');
+      setBeatPeaks(summary.peaks);
+      setBeatDurationSec(summary.durationSec);
+      setSampleRate(summary.sampleRate);
+    } catch {
+      setErrorMsg('テストビートの生成に失敗しました。');
+    } finally {
+      setLoadingBeat(false);
+    }
 
     return () => {
-      cancelled = true;
       engine.dispose();
       engineRef.current = null;
     };
@@ -122,24 +117,19 @@ export function App() {
     });
   }, []);
 
-  const handleSelectBuiltinBeat = async (beatId: BuiltinBeatId) => {
+  const handleSelectBuiltinBeat = (beatId: BuiltinBeatId) => {
     const engine = engineRef.current;
     if (!engine) return;
     engine.unlockContextSync();
     const meta = BUILTIN_BEATS.find((b) => b.id === beatId) ?? BUILTIN_BEATS[0];
     setActiveBeat(meta);
     engine.setBpm(meta.bpm);
-    setLoadingBeat(true);
     setErrorMsg(null);
-    try {
-      const buf = await engine.loadBuiltinBeat(beatId);
-      setBeatBuffer(buf);
-      setCurrentTimeSec(0);
-    } catch {
-      setErrorMsg('ビートの読み込みに失敗しました。');
-    } finally {
-      setLoadingBeat(false);
-    }
+    const summary = engine.prepareBuiltinBeat(beatId);
+    setBeatPeaks(summary.peaks);
+    setBeatDurationSec(summary.durationSec);
+    setSampleRate(summary.sampleRate);
+    setCurrentTimeSec(0);
   };
 
   const handleLocalBeatUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -150,13 +140,15 @@ export function App() {
     setLoadingBeat(true);
     setErrorMsg(null);
     try {
-      const buf = await engine.loadLocalBeatFile(file);
-      setBeatBuffer(buf);
+      const summary = await engine.loadLocalBeatFile(file);
+      setBeatPeaks(summary.peaks);
+      setBeatDurationSec(summary.durationSec);
+      setSampleRate(summary.sampleRate);
       setActiveBeat({
         id: `local-${Date.now()}`,
         name: file.name.replace(/\.[^.]+$/, ''),
         bpm: activeBeat.bpm,
-        bars: Math.max(4, Math.round((buf.duration * activeBeat.bpm) / 240)),
+        bars: Math.max(4, Math.round((summary.durationSec * activeBeat.bpm) / 240)),
         source: 'local',
         genre: 'Local File',
       });
@@ -180,7 +172,7 @@ export function App() {
 
   const handlePlay = () => {
     const engine = engineRef.current;
-    if (!engine || !beatBuffer) return;
+    if (!engine || beatDurationSec <= 0) return;
     engine.unlockContextSync();
     engine.play();
   };
@@ -193,7 +185,7 @@ export function App() {
 
   const beginRecordingFlow = async () => {
     const engine = engineRef.current;
-    if (!engine || !beatBuffer) return;
+    if (!engine || beatDurationSec <= 0) return;
     engine.unlockContextSync();
     setErrorMsg(null);
     const started = await engine.startRecording();
@@ -204,7 +196,7 @@ export function App() {
 
   const handleToggleRecord = () => {
     const engine = engineRef.current;
-    if (!engine || !beatBuffer) return;
+    if (!engine || beatDurationSec <= 0) return;
     engine.unlockContextSync();
 
     if (transport === 'recording') {
@@ -292,7 +284,7 @@ export function App() {
               id="open-export-modal-btn"
               type="button"
               onClick={() => setExportModalOpen(true)}
-              disabled={!beatBuffer || transport === 'recording'}
+              disabled={beatDurationSec <= 0 || transport === 'recording'}
               className="daw-btn inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-[10px] font-bold tracking-wide text-zinc-100 disabled:opacity-40 sm:px-2.5 sm:py-2 sm:text-[11px]"
             >
               <Download className="h-3.5 w-3.5 text-amber-400" />
@@ -309,7 +301,7 @@ export function App() {
               onChange={(e) => {
                 const val = e.target.value;
                 if (val === 'boombap-90' || val === 'night-trap-128') {
-                  void handleSelectBuiltinBeat(val);
+                  handleSelectBuiltinBeat(val);
                 }
               }}
               aria-label="ビート選択"
@@ -372,7 +364,8 @@ export function App() {
           </div>
         ) : (
           <EditTimeline
-            beatBuffer={beatBuffer}
+            beatPeaks={beatPeaks}
+            beatDurationSec={beatDurationSec}
             vocalTake={vocalTake}
             bpm={activeBeat.bpm}
             currentTimeSec={currentTimeSec}
@@ -409,7 +402,7 @@ export function App() {
       {/* Bottom Sticky Pro Tools Transport */}
       <TransportBar
         transport={transport}
-        disabled={loadingBeat || !beatBuffer}
+        disabled={loadingBeat || beatDurationSec <= 0}
         onRewind={() => engineRef.current?.seek(0)}
         onPlay={handlePlay}
         onStop={handleStop}
